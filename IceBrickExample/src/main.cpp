@@ -39,6 +39,9 @@ struct SceneData
     glm::vec4 camUp;
     glm::vec4 camRight;
     glm::ivec4 debugInfo = glm::ivec4(0,100,0,0);
+
+    float VoxelSize = Renderer::VOXEL_SIZE;
+    glm::vec3 pad0;
 };
 
 
