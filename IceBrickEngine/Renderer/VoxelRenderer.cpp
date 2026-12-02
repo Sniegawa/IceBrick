@@ -5,6 +5,7 @@
 #include "Renderer/VoxelFormat.hpp"
 
 #include "Core/IOHelper.hpp"
+#include "Renderer/VoxelInstance.hpp"
 
 namespace IceBrick::Renderer 
 {
@@ -23,19 +24,6 @@ namespace IceBrick::Renderer
 
         m_OutputTexture = device->CreateTexture(outTexture);
 
-        RHI::TextureDescription voxelTexDescription;
-        voxelTexDescription.width = GRID_SIZE;
-        voxelTexDescription.height = GRID_SIZE;
-        voxelTexDescription.depth = GRID_SIZE;
-
-        voxelTexDescription.format = RHI::TextureFormat::R16_UINT;
-        voxelTexDescription.type = RHI::TextureType::Texture3D;
-        voxelTexDescription.usage = RHI::TextureUsage::Sampled | RHI::TextureUsage::Bindless;
-        voxelTexDescription.filter = RHI::TextureFilter::Nearest;
-        voxelTexDescription.generateMips = true;
-
-        m_Volume.texture = device->CreateTexture(voxelTexDescription);
-
         RHI::BufferDescription volumeHandleBufferDesc;
         volumeHandleBufferDesc.usage = RHI::BufferUsage::UniformBuffer;
         volumeHandleBufferDesc.sizeInBytes = sizeof(VolumeHandleUBO);
@@ -43,18 +31,22 @@ namespace IceBrick::Renderer
         
         m_VolumeHandleBuffer = device->CreateBuffer(volumeHandleBufferDesc);
 
-        VolumeHandleUBO data{ device->GetTextureBindlessHandle(m_Volume.texture) };
-        device->Upload(m_VolumeHandleBuffer, data);
-
-        uint32_t mipLevels = static_cast<uint32_t>(std::floor(std::log2(GRID_SIZE))) + 1;
-        m_Volume.mipLevels = mipLevels;
-        m_Volume.dimensions = glm::ivec3(GRID_SIZE);
+        VolumeHandleUBO empty{ 0 };
+        device->Upload(m_VolumeHandleBuffer, empty);
 
         RHI::BufferDescription raycastHitDesc;
         raycastHitDesc.sizeInBytes = sizeof(RaycastHit);
         raycastHitDesc.usage = RHI::BufferUsage::StorageBuffer;
         raycastHitDesc.memoryAccess = RHI::BufferMemoryAccess::GpuToCpu;
         m_RaycastHitBuffer = device->CreateBuffer(raycastHitDesc);
+
+        
+        RHI::BufferDescription instanceBufDesc;
+        instanceBufDesc.sizeInBytes = sizeof(InstanceBufferData);
+        instanceBufDesc.usage = RHI::BufferUsage::StorageBuffer;
+        instanceBufDesc.memoryAccess = RHI::BufferMemoryAccess::CpuToGpu;
+        m_InstanceBuffer = device->CreateBuffer(instanceBufDesc);
+        device->Upload(m_InstanceBuffer, m_InstanceData);
 
         std::string voxelSource = ReadShaderFile("../../../IceBrickEngine/Renderer/Voxel.comp");
         m_VoxelPipeline = device->CreateComputePipeline(voxelSource);
@@ -63,13 +55,13 @@ namespace IceBrick::Renderer
         m_VoxelPipelineResources.SetUniformBuffer(1, m_VolumeHandleBuffer);
         m_VoxelPipelineResources.SetUniformBuffer(2, sceneDataBuffer);
         m_VoxelPipelineResources.SetStorageBuffer(3, m_RaycastHitBuffer);
+        m_VoxelPipelineResources.SetStorageBuffer(4, m_InstanceBuffer);
     }
     VoxelRenderer::~VoxelRenderer()
     {
         auto* device = RHI::GetDevice();
 
         device->DestroyTexture(m_OutputTexture);
-        device->DestroyTexture(m_Volume.texture);
         device->DeleteBuffer(m_RaycastHitBuffer);
         device->DestroyPipeline(m_VoxelPipeline);
     }
@@ -92,9 +84,22 @@ namespace IceBrick::Renderer
         device->InsertImageMemoryBarrier(RHI::MemoryBarrierBits::ShaderImageAccess);
     }
 
-    void VoxelRenderer::UploadVoxelData(std::span<Voxel> data, int mip)
+    void VoxelRenderer::SetStaticVolume(const VoxelVolumeRef& volume)
     {
-        RHI::GetDevice()->SetTextureData(m_Volume.texture, data.data(), data.size_bytes(), mip);
+        m_StaticVolume = volume;
+        VolumeHandleUBO data{ RHI::GetDevice()->GetTextureBindlessHandle(volume.texture) };
+        RHI::GetDevice()->Upload(m_VolumeHandleBuffer, data);
+    }
+
+    void VoxelRenderer::UploadInstances(std::span<const VoxelInstance> instances)
+    {
+        const size_t count = std::min(instances.size(), MAX_DYNAMIC_INSTANCES);
+        m_InstanceData.count = static_cast<uint32_t>(count);
+
+        if(count > 0)
+            std::memcpy(m_InstanceData.instances, instances.data(), count * sizeof(VoxelInstance));
+
+        RHI::GetDevice()->Upload(m_InstanceBuffer, m_InstanceData);
     }
 
     RaycastHit VoxelRenderer::getHitData()

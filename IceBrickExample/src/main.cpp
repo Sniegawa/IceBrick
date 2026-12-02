@@ -5,6 +5,7 @@
 #include "RHI/rhi_handles.hpp"
 #include "RHI/rhi_types.hpp"
 #include "Renderer/VoxelFormat.hpp"
+#include "Renderer/VoxelInstance.hpp"
 #include "Renderer/VoxelModifier.hpp"
 #include "Renderer/VoxelRenderer.hpp"
 
@@ -81,20 +82,32 @@ int main(int argc, char** argv)
     brush.op        = Renderer::BrushOp::Place;
     glm::vec3 RawBrushColor = glm::vec3(0.0f);
 
-
-
-
-    Renderer::VoxelVolumeRef volumeRef = renderer.getVolumeRef();
-
     unsigned int VoxelRenderNative = static_cast<unsigned int>(reinterpret_cast<uintptr_t>(device->GetTextureNativeHandle(renderer.GetOutTextureHandle())));
 
+    Renderer::VoxelVolumeRef StaticWorld;
+    {
+        //MeshData meshData = Load("../../../IceBrickExample/src/MaterialsVariantsShoe.glb");
+        MeshData meshData = Load("/home/sniegawa/Downloads/SanMiguel/SanMiguel.glb");
+        Renderer::VoxelMesh voxelizedMesh = Voxelize(meshData);
+        StaticWorld = Renderer::CreateVoxelVolume(voxelizedMesh, modifier);
+    }
+
+    renderer.SetStaticVolume(StaticWorld);
+
+    Renderer::VoxelVolumeRef ShoeModel;
     {
         MeshData meshData = Load("../../../IceBrickExample/src/MaterialsVariantsShoe.glb");
-        VoxelMesh voxelizedMesh = Voxelize(meshData);
-
-        renderer.UploadVoxelData(voxelizedMesh.VoxelMesh, 0);
+        Renderer::VoxelMesh shoe = Voxelize(meshData);
+        ShoeModel = Renderer::CreateVoxelVolume(shoe, modifier);
     }
-    modifier.RebuildMips(volumeRef, glm::ivec3(0), volumeRef.dimensions - 1);
+
+    glm::vec3 shoeBasePos = glm::vec3(5.0f, 1.5f, 5.0f);
+    float t = 0.0f;
+
+    std::vector<Renderer::VoxelInstance> frameInstances;
+
+
+
 
     Renderer::RaycastHit LastHit;
 
@@ -112,7 +125,16 @@ int main(int argc, char** argv)
         LastHit = renderer.getHitData();
         glfwPollEvents();
         
-        
+        t += deltaTime;
+        glm::vec3 animatedPos = shoeBasePos + glm::vec3(0.0f, std::sin(t * 2.0f) * 0.15f, 0.0f);
+        glm::quat spinY       = glm::angleAxis(t * 1.2f, glm::vec3(0.0f, 1.0f, 0.0f));
+        glm::quat tiltZ       = glm::angleAxis(glm::radians(15.0f), glm::vec3(0.0f, 0.0f, 1.0f));
+        glm::quat rotation    = spinY * tiltZ;        
+
+        frameInstances.clear();
+        frameInstances.push_back(Renderer::BuildVoxelInstance(ShoeModel, animatedPos, rotation));
+
+
         brushCooldown += deltaTime;
         if(isCameraActive && brushCooldown >= 0.06f)
         {
@@ -129,11 +151,12 @@ int main(int argc, char** argv)
                 };
                 brush.voxelData = Renderer::Voxel::Pack(to8Bit(RawBrushColor.r),to8Bit(RawBrushColor.g),to8Bit(RawBrushColor.b),true);
 
-                modifier.ApplyBrush(volumeRef, brush);
+                modifier.ApplyBrush(StaticWorld, brush);
                 brushCooldown = 0.0f;
             }
         }
 
+        renderer.UploadInstances(frameInstances);
         renderer.Draw();
         
         ImGui_ImplOpenGL3_NewFrame();

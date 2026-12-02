@@ -263,33 +263,48 @@ static uint8_t Quantize5BitTo8(uint8_t c)
     return static_cast<uint8_t>((q5 << 3) | (q5 >> 2));           // 0..255 full range
 }
 
-VoxelMesh Voxelize(const MeshData& data)
+IceBrick::Renderer::VoxelMesh Voxelize(const MeshData& data)
 {
     auto start = std::chrono::steady_clock::now();
-    VoxelMesh vMesh;
-    size_t voxels = 0;
 
-    constexpr size_t GRID_SIZE = IceBrick::Renderer::GRID_SIZE;
-    
+    IceBrick::Renderer::VoxelMesh vMesh;
+
+    if(IceBrick::Renderer::VOXEL_SIZE <= 1e-6f || data.vertices.empty() || data.indices.empty())
+        return vMesh;
+
+
+    glm::vec3 size = data.localMax - data.localMin;
+    glm::uvec3 rawDims = glm::max(glm::uvec3(1u), glm::uvec3(glm::ceil(size / IceBrick::Renderer::VOXEL_SIZE)));
+
+    glm::uvec3 gridDims(
+            std::bit_ceil(rawDims.x),
+            std::bit_ceil(rawDims.y),
+            std::bit_ceil(rawDims.z)
+    );
+
+    vMesh.gridDims = gridDims;
+
+    const size_t sliceStride = static_cast<size_t>(gridDims.x) * static_cast<size_t>(gridDims.y);
+    const size_t totalVoxels = sliceStride * static_cast<size_t>(gridDims.z);
+
+    if(totalVoxels >= static_cast<size_t>(1024) * 1024 * 1024)
+    {
+        spdlog::error("VOXEL SIZE IS TOO SMALL FOR THIS MESH");
+        return vMesh;
+    }
+
     struct VoxelAccum {
         glm::vec3 colorSum = glm::vec3(0.0f);
         uint32_t count = 0;
     };
     std::unordered_map<size_t, VoxelAccum> accum;
-    accum.reserve(1 << 20); // Pre reserve around 1 MB
-    vMesh.VoxelMesh.resize(GRID_SIZE * GRID_SIZE * GRID_SIZE, IceBrick::Renderer::Voxel{0});
+    accum.reserve(totalVoxels);
+    vMesh.VoxelMesh.resize(totalVoxels, IceBrick::Renderer::Voxel{0});
 
-    glm::vec3 size = data.localMax - data.localMin;
-    glm::vec3 center = data.localMin + (size * 0.5f);
-    
-    float TargetSize = static_cast<float>(GRID_SIZE - 1);
+    const float invVoxelSize = 1.0f / IceBrick::Renderer::VOXEL_SIZE;
+    const glm::ivec3 maxCell = glm::ivec3(gridDims) - 1;
 
-    float maxDimension = std::max(std::max(size.x,size.y),size.z);
-    if(maxDimension <= 1e-6f)
-        return vMesh;
-
-
-    float scaleFactor = TargetSize / maxDimension; // TODO Check if there is no divide by 0
+    size_t voxels = 0;
     for(const auto& sub : data.subMeshes)
     {
         const TextureData* tex = (sub.textureIndex >= 0 && sub.textureIndex < static_cast<int32_t>(data.textures.size())) ? &data.textures[sub.textureIndex] : nullptr;
@@ -300,17 +315,9 @@ VoxelMesh Voxelize(const MeshData& data)
             auto V1 = data.vertices[data.indices[i + 1]];
             auto V2 = data.vertices[data.indices[i + 2]];
 
-            auto P0 = V0.position - center;
-            auto P1 = V1.position - center;
-            auto P2 = V2.position - center;
-
-            P0 *= scaleFactor;
-            P1 *= scaleFactor;
-            P2 *= scaleFactor;
-
-            P0 += glm::vec3(GRID_SIZE / 2.0f);
-            P1 += glm::vec3(GRID_SIZE / 2.0f);
-            P2 += glm::vec3(GRID_SIZE / 2.0f);
+            auto P0 = (V0.position - data.localMin) * invVoxelSize;
+            auto P1 = (V1.position - data.localMin) * invVoxelSize;
+            auto P2 = (V2.position - data.localMin) * invVoxelSize;
 
             glm::vec3 E0 = P1 - P0;
             glm::vec3 E1 = P2 - P1;
@@ -318,11 +325,8 @@ VoxelMesh Voxelize(const MeshData& data)
 
             glm::vec3 N = glm::cross(E0,E1);
 
-            glm::ivec3 triMin = glm::floor(glm::min(glm::min(P0,P1),P2)); 
-            glm::ivec3 triMax = glm::floor(glm::max(glm::max(P0,P1),P2));
-
-            triMin = glm::clamp(triMin, glm::ivec3(0), glm::ivec3(GRID_SIZE - 1));
-            triMax = glm::clamp(triMax, glm::ivec3(0), glm::ivec3(GRID_SIZE - 1));
+            glm::ivec3 triMin = glm::clamp(glm::ivec3(glm::floor(glm::min(glm::min(P0, P1), P2))), glm::ivec3(0), maxCell);
+            glm::ivec3 triMax = glm::clamp(glm::ivec3(glm::floor(glm::max(glm::max(P0, P1), P2))), glm::ivec3(0), maxCell);
 
             // Quick check for dense meshes
             if(triMin == triMax)
@@ -331,7 +335,8 @@ VoxelMesh Voxelize(const MeshData& data)
                 glm::vec3 vtxColor = (V0.color + V1.color + V2.color) * (1.0f / 3.0f);
                 glm::vec3 texColor = tex ? SampleTexture(*tex, uv) : glm::vec3(1.0f);
 
-                size_t flatIndex = static_cast<size_t>(triMin.z) * GRID_SIZE * GRID_SIZE + static_cast<size_t>(triMin.y) * GRID_SIZE + static_cast<size_t>(triMin.x);
+                // Non-cubic flat index
+                size_t flatIndex = static_cast<size_t>(triMin.z) * sliceStride + static_cast<size_t>(triMin.y) * gridDims.x + static_cast<size_t>(triMin.x);
 
                 accum[flatIndex].colorSum += texColor * sub.baseColorFactor * vtxColor;
                 accum[flatIndex].count++;
@@ -474,7 +479,7 @@ VoxelMesh Voxelize(const MeshData& data)
                         glm::vec3 finalColor = texColor * sub.baseColorFactor * vtxColor;
                         
                         
-                        size_t flatIndex = static_cast<size_t>(z) * (GRID_SIZE * GRID_SIZE) + static_cast<size_t>(y) * (GRID_SIZE) + static_cast<size_t>(x);
+                        size_t flatIndex = static_cast<size_t>(z) * sliceStride + static_cast<size_t>(y) * gridDims.x + static_cast<size_t>(x);
 
                         accum[flatIndex].colorSum += finalColor;
                         accum[flatIndex].count++;

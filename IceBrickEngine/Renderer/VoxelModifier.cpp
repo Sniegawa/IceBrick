@@ -3,6 +3,7 @@
 #include "RHI/rhi_types.hpp"
 #include "glm/vector_relational.hpp"
 
+#include "Renderer/VoxelInstance.hpp"
 #include "Core/IOHelper.hpp"
 
 namespace IceBrick::Renderer

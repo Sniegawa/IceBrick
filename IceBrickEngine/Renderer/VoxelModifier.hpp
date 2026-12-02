@@ -3,20 +3,13 @@
 #include "RHI/rhi_handles.hpp"
 #include "RHI/rhi_pipeline_resources.hpp"
 #include "RHI/rhi_types.hpp"
-#include "VoxelFormat.hpp"
 #include <cstdint>
 #include <glm/glm.hpp>
 
 namespace IceBrick::Renderer
 {
-    // Non owning handle
-    struct VoxelVolumeRef
-    {
-        RHI::TextureHandle texture{};
-        glm::ivec3 dimensions{0};
-        uint32_t mipLevels = 1;
-    };
-
+    struct VoxelVolumeRef;
+    
     enum class BrushShape : uint32_t
     {
         Sphere = 0,

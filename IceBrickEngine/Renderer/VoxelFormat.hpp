@@ -1,9 +1,11 @@
 #pragma once
 
-#include "glm/ext/vector_int3.hpp"
+#include <glm/glm.hpp>
 #include <cstdint>
 namespace IceBrick::Renderer
 {
+    constexpr float VOXEL_SIZE = 0.1f;
+
     struct Voxel
     {
         uint16_t data;

@@ -1,6 +1,8 @@
 #version 460 core
 #extension GL_ARB_bindless_texture : require
 
+const float VOXEL_SIZE = 0.05;
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(rgba8, binding = 0) uniform writeonly image2D u_OutputImage;
@@ -9,6 +11,34 @@ struct Ray
 {
     vec3 origin;
     vec3 direction;
+};
+
+struct VoxelInstance
+{
+    mat4 invModel;
+    mat4 model;
+
+    vec3 worldAABBMin;
+    uint maxMipLevel;
+
+    vec3 worldAABBMax;
+    uint flags;
+
+    uvec3 gridDims;
+    uint pad0;
+
+    uvec2 tex;
+    uint pad1;
+    uint pad2;
+};
+
+struct HitInfo
+{
+    float t;
+    vec3 worldNormal;
+    ivec3 localCell;
+    uint voxelData;
+    int instanceIdx;
 };
 
 layout(std140, binding = 1) uniform VolumeHandleBuffer
@@ -36,10 +66,17 @@ layout(std430, binding = 3) writeonly buffer RaycastPickBuffer
     uint u_Pad;
 };
 
-uint GetVoxel(ivec3 pos, int lod)
+layout(std430, binding = 4) readonly buffer InstanceBuffer
 {
-    return texelFetch(u_VoxelGrid, pos, lod).r;
-}
+    uint u_InstanceCount;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    VoxelInstance u_Instances[];
+};
+
+uint checks = 0;
+
 
 vec3 UnpackVoxelColor(uint voxelData)
 {
@@ -82,6 +119,197 @@ vec3 DebugHeatmap(uint checks, int threshold)
 
     return mix(stops[idx], stops[idx + 1], frac);
 }
+
+bool intersectAABB(vec3 ro, vec3 invDir, vec3 bMin, vec3 bMax, out float tEntry, out float tExit, out vec3 tNear)
+{
+    vec3 t0 = (bMin - ro) * invDir;
+    vec3 t1 = (bMax - ro) * invDir;
+    tNear = min(t0, t1);
+    vec3 tFar = max(t0, t1);
+
+    tEntry = max(max(tNear.x, tNear.y), tNear.z);
+    tExit = min(min(tFar.x, tFar.y), tFar.z);
+
+    return tExit >= max(0.0, tEntry);
+}
+
+vec3 SafeInvDir(vec3 d)
+{
+    if(abs(d.x) < 1e-6) d.x = (d.x < 0.0) ? -1e-6 : 1e-6;
+    if(abs(d.y) < 1e-6) d.y = (d.y < 0.0) ? -1e-6 : 1e-6;
+    if(abs(d.z) < 1e-6) d.z = (d.z < 0.0) ? -1e-6 : 1e-6;
+    return 1.0 / d;
+}
+
+bool TraceVolumeDDA(
+        usampler3D volume,
+        ivec3 baseDims,
+        int maxLod,
+        vec3 localO,
+        vec3 localD,
+        float maxT,
+        out float outT,
+        out vec3 outLocalNormal,
+        out ivec3 outCell,
+        out uint outVoxelData
+)
+{
+    vec3 invDir = SafeInvDir(localD);
+
+    float tEntry, tExit;
+    vec3 tNear;
+    if(!intersectAABB(localO, invDir, vec3(0.0), vec3(baseDims), tEntry, tExit, tNear))
+        return false;
+
+    float tStart = max(0.0, tEntry);
+    if(tStart >= maxT)
+        return false;
+
+    vec3 startOrigin = localO + tStart * localD;
+
+    ivec3 stepDir = ivec3(sign(localD));
+    if(stepDir.x == 0) stepDir.x = 1;
+    if(stepDir.y == 0) stepDir.y = 1;
+    if(stepDir.z == 0) stepDir.z = 1;
+
+    ivec3 mask = ivec3(0);
+    if(tEntry > 0.0)
+    {
+        mask = ivec3(
+                int(tNear.x >= tNear.y && tNear.x >= tNear.z),
+                int(tNear.y >= tNear.x && tNear.y >= tNear.z),
+                int(tNear.z >= tNear.y && tNear.z >= tNear.x)
+        );
+    }
+
+    int lod = maxLod;
+    float t = 0.0;
+
+    ivec3 startDims = max(ivec3(1), baseDims >> lod);
+    ivec3 cell = clamp(ivec3(floor(startOrigin)) >> lod, ivec3(0), startDims - 1);
+    
+    while(true)
+    {
+        checks++;
+        uint voxelData = texelFetch(volume, cell, lod).r;
+
+        if(isVoxelSolid(voxelData))
+        {
+            if(lod == 0)
+            {
+                outT = tStart + t;
+                outLocalNormal = vec3(mask) * vec3(-stepDir);
+                outCell = cell;
+                outVoxelData = voxelData;
+                return true;
+            }
+
+            lod--;
+            vec3 pos = startOrigin + t * localD;
+            ivec3 child = ivec3(floor(pos)) >> lod;
+            cell = clamp(child, cell * 2, cell * 2 + 1);
+            continue;
+        }
+
+        float cellSize = float(1 << lod);
+        vec3 exitPlane = (vec3(cell) + vec3(greaterThan(stepDir, ivec3(0)))) * cellSize;
+        vec3 tPlane = (exitPlane - startOrigin) * invDir;
+
+        ivec3 mipDims = max(ivec3(1), baseDims >> lod);
+        int oldCoord, newCoord, axisLimit;
+
+        if (tPlane.x < tPlane.y && tPlane.x < tPlane.z)
+        {
+            t = max(t, tPlane.x);
+            oldCoord = cell.x; cell.x += stepDir.x; newCoord = cell.x;
+            axisLimit = mipDims.x;
+            mask = ivec3(1, 0, 0);
+        }
+        else if (tPlane.y < tPlane.z)
+        {
+            t = max(t, tPlane.y);
+            oldCoord = cell.y; cell.y += stepDir.y; newCoord = cell.y;
+            axisLimit = mipDims.y;
+            mask = ivec3(0, 1, 0);
+        }
+        else
+        {
+            t = max(t, tPlane.z);
+            oldCoord = cell.z; cell.z += stepDir.z; newCoord = cell.z;
+            axisLimit = mipDims.z;
+            mask = ivec3(0, 0, 1);
+        }
+
+        if (newCoord < 0 || newCoord >= axisLimit || (tStart + t) >= maxT)
+            break;
+
+        if (lod < maxLod && (oldCoord >> 1) != (newCoord >> 1))
+        {
+            lod++;
+            cell >>= 1;
+        }
+    }
+
+    return false;
+}
+
+bool traceWorld(Ray r, out HitInfo hit)
+{
+    hit.t = 1e30;
+    hit.instanceIdx = -1;
+
+    float hitT;
+    vec3 localNormal;
+    ivec3 cell;
+    uint voxelData;
+
+    if(uvec2(u_VoxelGrid) != uvec2(0u))
+    {
+        ivec3 staticDims = textureSize(u_VoxelGrid, 0);
+        int staticMaxLod = min(9, textureQueryLevels(u_VoxelGrid) - 1);
+
+        vec3 staticO = r.origin / VOXEL_SIZE;
+        vec3 staticD = r.direction / VOXEL_SIZE;
+
+        if(TraceVolumeDDA(u_VoxelGrid, staticDims, staticMaxLod, staticO, staticD, hit.t, hitT, localNormal, cell, voxelData))
+        {
+            hit.t = hitT;
+            hit.worldNormal = localNormal;
+            hit.localCell = cell;
+            hit.voxelData = voxelData;
+            hit.instanceIdx = -1;
+        }
+    }
+
+    vec3 worldInvDir = SafeInvDir(r.direction);
+    for(uint i = 0u; i < u_InstanceCount; i++)
+    {
+        VoxelInstance inst = u_Instances[i];
+        if((inst.flags & 1u) == 0u) continue; // Do not render not shown voxels
+
+        float aabbEntry, aabbExit;
+        vec3 aabbNear;
+        if(!intersectAABB(r.origin, worldInvDir, inst.worldAABBMin, inst.worldAABBMax, aabbEntry, aabbExit, aabbNear) || aabbEntry >= hit.t)
+        {
+            continue;
+        }
+
+        vec3 localO = (inst.invModel * vec4(r.origin, 1.0)).xyz;
+        vec3 localD = (inst.invModel * vec4(r.direction, 0.0)).xyz;
+
+        if(TraceVolumeDDA(usampler3D(inst.tex), ivec3(inst.gridDims), int(inst.maxMipLevel), localO, localD, hit.t, hitT, localNormal, cell, voxelData))
+        {
+            hit.t = hitT;
+            hit.worldNormal = normalize(transpose(mat3(inst.invModel)) * localNormal);
+            hit.localCell = cell;
+            hit.voxelData = voxelData;
+            hit.instanceIdx = int(i);
+        }
+    }
+
+    return hit.t < 1e29;
+}
+
 void main()
 {
     vec2 pixel = vec2(gl_GlobalInvocationID.xy);
@@ -110,144 +338,24 @@ void main()
         (screenPos.y * u_CamUp.xyz)
     );
 
-    vec3 safeDir = r.direction;
-    if(abs(safeDir.x) <0.000001) safeDir.x = (safeDir.x < 0.0) ? -0.000001 : 0.000001;
-    if(abs(safeDir.y) <0.000001) safeDir.y = (safeDir.y < 0.0) ? -0.000001 : 0.000001;
-    if(abs(safeDir.z) <0.000001) safeDir.z = (safeDir.z < 0.0) ? -0.000001 : 0.000001;
-
-    ivec3 baseDims = textureSize(u_VoxelGrid,0);
-    vec3 boxMin = vec3(0.0);
-    vec3 boxMax = vec3(baseDims);
-
-    vec3 invDir = 1.0 / safeDir;
-
-    vec3 t0 = (boxMin - r.origin) * invDir;
-    vec3 t1 = (boxMax - r.origin) * invDir;
-
-    vec3 tNear = min(t0, t1);
-    vec3 tFar = max(t0, t1);
-
-    float tEntry = max(max(tNear.x, tNear.y), tNear.z);
-    float tExit = min(min(tFar.x, tFar.y), tFar.z);
-
-    if(tEntry > tExit || tExit < 0.0)
-    {
-        imageStore(u_OutputImage, ivec2(pixel), u_BackgroundColor);
-        return;
-    }
-
-    r.origin = r.origin + max(0.0, tEntry) * r.direction;
-
-    ivec3 step = ivec3(sign(r.direction));
-    if(step.x == 0) step.x = 1;
-    if(step.y == 0) step.y = 1;
-    if(step.z == 0) step.z = 1;
-
     vec3 color = u_BackgroundColor.xyz;
-    ivec3 mask = ivec3(0);
-    if(tEntry > 0.0)
+    HitInfo hit;
+
+    if(traceWorld(r, hit))
     {
-        mask = ivec3(
-                int(tNear.x >= tNear.y && tNear.x >= tNear.z),
-                int(tNear.y > tNear.x && tNear.y >= tNear.z),
-                int(tNear.z > tNear.x && tNear.z > tNear.y)
-                );
+        vec3 baseColor = UnpackVoxelColor(hit.voxelData);
+        const vec3 lightDir = normalize(u_SunDir.xyz);
+        float diffuse = max(dot(hit.worldNormal, lightDir), 0.1);
+        color = baseColor * diffuse;
+
+        if(isCenterPixel)
+        {
+            u_HitCell = hit.localCell;
+            u_HitNormal = ivec3(round(hit.worldNormal));
+            u_HitValid = 1u;
+        }
     }
-    
-    // Debug info
-    uint checks = 0;
 
-    
-
-    int maxLod = min(9, textureQueryLevels(u_VoxelGrid) - 1);
-    int lod = maxLod;
-    float t = 0.0;
-
-    ivec3 startDims = max(ivec3(1), baseDims >> lod);
-    ivec3 cell = clamp(ivec3(floor(r.origin)) >> lod, ivec3(0), startDims - 1);
-
-
-    while(true)
-    {
-        checks++;
-        uint voxelData = GetVoxel(cell, lod);
-
-        if(isVoxelSolid(voxelData))
-        {
-            if(lod == 0)
-            { 
-                vec3 baseColor = UnpackVoxelColor(voxelData);
-                const vec3 lightDir = normalize(u_SunDir.xyz);
-                vec3 normal = vec3(mask) * vec3(-step);
-                float diffuse = max(dot(normal, lightDir), 0.1);
-                color = baseColor * diffuse;
-
-                if(isCenterPixel)
-                {
-                    u_HitCell = cell;
-                    u_HitNormal = ivec3(mask * vec3(-step));
-                    u_HitValid = 1u;
-                }
-
-                break;
-            }
-
-            lod--;
-            vec3 pos = r.origin + t * r.direction;
-            ivec3 child = ivec3(floor(pos)) >> lod;
-            cell = clamp(child, cell * 2, cell * 2 + 1);
-            continue;
-        }
-
-        float cellSize = float(1 << lod);
-        vec3 exitPlane = (vec3(cell) + vec3(greaterThan(step, ivec3(0)))) * cellSize;
-        vec3 tPlane = (exitPlane - r.origin) * invDir;
-
-        ivec3 mipDims = max(ivec3(1), baseDims >> lod);
-        int oldCoord;
-        int newCoord;
-        int axisLimit;
-
-        if(tPlane.x < tPlane.y && tPlane.x < tPlane.z)
-        {
-            t = max(t, tPlane.x);
-            oldCoord = cell.x;
-            cell.x += step.x;
-            newCoord = cell.x;
-            axisLimit = mipDims.x;
-            mask = ivec3(1, 0, 0);
-        }
-        else if(tPlane.y < tPlane.z)
-        {
-            t = max(t, tPlane.y);
-            oldCoord = cell.y;
-            cell.y += step.y;
-            newCoord = cell.y;
-            axisLimit = mipDims.y;
-            mask = ivec3(0, 1, 0);
-        }
-        else
-        {
-            t = max(t, tPlane.z);
-            oldCoord = cell.z;
-            cell.z += step.z;
-            newCoord = cell.z;
-            axisLimit = mipDims.z;
-            mask = ivec3(0, 0, 1);
-        }
-
-        if(newCoord < 0 || newCoord >= axisLimit)
-            break;
-
-
-        // If hit nothing go back to higher LOD
-        if(lod < maxLod && (oldCoord >> 1) != (newCoord >> 1))
-        {
-            lod++;
-            cell >>= 1;
-        }
-
-    }
     if(isCenterPixel)
         color = vec3(1.0) - color; // dot crosshair
 

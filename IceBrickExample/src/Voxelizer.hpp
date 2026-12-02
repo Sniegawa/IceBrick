@@ -2,7 +2,9 @@
 
 #include "Renderer/VoxelFormat.hpp"
 #include "Renderer/VoxelRenderer.hpp"
+#include "Renderer/VoxelInstance.hpp"
 #include "glm/glm.hpp"
+
 #include <filesystem>
 #include <limits>
 
@@ -40,14 +42,7 @@ struct MeshData
     glm::vec3 localMax = glm::vec3(std::numeric_limits<float>::lowest());
 };
 
-struct VoxelMesh
-{
-    std::vector<IceBrick::Renderer::Voxel> VoxelMesh;
-    std::vector<std::vector<IceBrick::Renderer::Voxel>> Mips;
-};
 
 MeshData Load(const std::filesystem::path& filepath);
 
-
-VoxelMesh Voxelize(const MeshData& data);
-
+IceBrick::Renderer::VoxelMesh Voxelize(const MeshData& data);

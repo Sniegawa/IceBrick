@@ -3,6 +3,7 @@
 #include "RHI/rhi_handles.hpp"
 #include "RHI/rhi_pipeline_resources.hpp"
 #include "Renderer/VoxelFormat.hpp"
+#include "Renderer/VoxelInstance.hpp"
 #include "Renderer/VoxelModifier.hpp" // TODO: Move VoxelVolumeRef somewhere else
 
 #include <glm/glm.hpp>
@@ -29,8 +30,6 @@ namespace IceBrick::Renderer
     };
 
 
-    constexpr size_t GRID_SIZE = 512;
-
     class VoxelRenderer
     {
     public:
@@ -39,17 +38,21 @@ namespace IceBrick::Renderer
 
         void Draw();
 
-        void UploadVoxelData(std::span<Voxel> data, int mip);
+        void SetStaticVolume(const VoxelVolumeRef& volume);
+        void UploadInstances(std::span<const VoxelInstance> instances);
 
         RHI::TextureHandle GetOutTextureHandle() { return m_OutputTexture; }
 
         RaycastHit getHitData();
-        VoxelVolumeRef getVolumeRef() { return m_Volume; }
+        VoxelVolumeRef getVolumeRef() { return m_StaticVolume; }
 
     private:
-        VoxelVolumeRef m_Volume;
+        VoxelVolumeRef m_StaticVolume;
         RHI::TextureHandle m_OutputTexture;
         RHI::BufferHandle m_VolumeHandleBuffer;
+
+        RHI::BufferHandle m_InstanceBuffer;
+        InstanceBufferData m_InstanceData;
 
         RHI::BufferHandle m_RaycastHitBuffer;
 
